@@ -36,7 +36,7 @@ const userTokens = new Map();
 const pendingUserNotifications = new Map();
 const recentBankStatusChanges = [];
 const MAX_BANK_STATUS_HISTORY = 20;
-const BANK_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const BANK_STATUS_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const STATE_FILE = join(__dirname, 'notification-state.json');
 
 function pruneBankStatusHistory() {
