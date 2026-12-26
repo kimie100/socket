@@ -46,7 +46,10 @@ io.on('connection', (socket) => {
   socket.on('register_token', (data) => {
     const { token, userId } = data;
     userTokens.set(userId || socket.id, token);
-    socket.join(userId);
+    if (userId) {
+      socket.join(userId);
+    }
+    socket.join('app_users');
     console.log('Token registered:', token);
   });
   socket.on('join room', (room) => {
@@ -151,13 +154,14 @@ app.post('/api/hold', async (req, res) => {
 // Notification Handler Function (Shared)
 // ============================================
 async function handleNotification(data) {
-  const { username, type, amount, bankName, name, status } = data;
+  const { username, type, amount, bankName, name, status, reason } = data;
 
   console.log('🔔 Processing notification for:', username);
-  console.log('📊 Data:', { type, amount, bankName, name, status });
+  console.log('📊 Data:', { type, amount, bankName, name, status, reason });
 
   const notificationTitle = type || 'Notification';
-  const notificationBody = `${status || ''} RM${amount || ''}`.trim();
+  const baseBody = `${status || ''} RM${amount || ''}`.trim();
+  const notificationBody = reason ? `${baseBody} - ${reason}` : baseBody;
 
   // ✅ Check if user is currently connected via Socket.IO
   const userRoom = io.sockets.adapter.rooms.get(username);
@@ -176,6 +180,7 @@ async function handleNotification(data) {
       bankName: bankName,
       name: name,
       status: status,
+      reason: reason || '',
       timestamp: Date.now()
     });
     console.log(`✅ Socket notification sent to room: ${username}`);
@@ -196,6 +201,7 @@ async function handleNotification(data) {
             bankName: String(bankName || ''),
             name: String(name || ''),
             status: String(status || ''),
+            reason: String(reason || ''),
             route: '/splash'
           }
         );
@@ -266,7 +272,7 @@ async function sendFCMNotification(token, title, body, data = {}) {
 
 app.post('/api/user', async (req, res) => {
   try {
-    const { amount, bankName, name, type, username, status } = req.body;
+    const { amount, bankName, name, type, username, status, reason } = req.body;
 
     console.log('📨 [API /api/user] Received:', req.body);
 
@@ -285,7 +291,8 @@ app.post('/api/user', async (req, res) => {
       amount,
       bankName,
       name,
-      status
+      status,
+      reason
     });
 
     console.log('✅ [API /api/user] Notification processed successfully');
@@ -299,6 +306,83 @@ app.post('/api/user', async (req, res) => {
 
   } catch (error) {
     console.error('❌ [API /api/user] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
+app.post('/api/bank-status', async (req, res) => {
+  try {
+    const { bankId, bankName, accountNo, oldStatus, newStatus } = req.body;
+
+    console.log('🏦 [API /api/bank-status] Received:', req.body);
+
+    if (!bankName || !newStatus) {
+      return res.status(400).json({
+        success: false,
+        error: 'bankName and newStatus are required'
+      });
+    }
+
+    const title = `Bank Status: ${newStatus}`;
+    const body = `${bankName}${accountNo ? ` (${accountNo})` : ''} → ${newStatus}`;
+    const payloadData = {
+      type: 'bank_status',
+      bankId: String(bankId || ''),
+      bankName: String(bankName || ''),
+      accountNo: String(accountNo || ''),
+      oldStatus: String(oldStatus || ''),
+      newStatus: String(newStatus || ''),
+      route: '/bank'
+    };
+
+    // Broadcast via FCM topic to all logged-in Apps (foreground, background, and terminated)
+    let fcmMessageId = null;
+    try {
+      fcmMessageId = await getMessaging().send({
+        topic: 'bank_status',
+        notification: {
+          title,
+          body,
+        },
+        data: payloadData,
+        android: {
+          priority: 'high',
+          notification: {
+            sound: 'default',
+            channelId: 'high_importance_channel',
+          }
+        },
+        apns: {
+          payload: {
+            aps: {
+              sound: 'default',
+              badge: 1,
+            }
+          }
+        }
+      });
+      console.log('✅ [API /api/bank-status] FCM topic sent:', fcmMessageId);
+    } catch (fcmError) {
+      console.error('❌ [API /api/bank-status] FCM topic send failed:', fcmError.message);
+    }
+
+    // Silent Socket.IO event for online Apps to immediately refresh bank list
+    io.to('app_users').emit('bank-status-changed', {
+      ...payloadData,
+      timestamp: Date.now()
+    });
+
+    res.json({
+      success: true,
+      event: 'bank-status-changed',
+      fcmMessageId,
+      message: 'Bank status notification broadcasted successfully'
+    });
+  } catch (error) {
+    console.error('❌ [API /api/bank-status] Error:', error);
     res.status(500).json({
       success: false,
       error: error.message
