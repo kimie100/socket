@@ -33,6 +33,19 @@ const io = new Server(httpServer, {
 
 
 const userTokens = new Map();
+const recentBankStatusChanges = [];
+const MAX_BANK_STATUS_HISTORY = 20;
+const BANK_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function pruneBankStatusHistory() {
+  const cutoff = Date.now() - BANK_STATUS_TTL_MS;
+  while (
+    recentBankStatusChanges.length > 0 &&
+    recentBankStatusChanges[recentBankStatusChanges.length - 1].timestamp < cutoff
+  ) {
+    recentBankStatusChanges.pop();
+  }
+}
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
@@ -51,6 +64,12 @@ io.on('connection', (socket) => {
     }
     socket.join('app_users');
     console.log('Token registered:', token);
+
+    // Send recent bank status changes so newly logged-in Apps see unread updates in-app
+    pruneBankStatusHistory();
+    if (recentBankStatusChanges.length > 0) {
+      socket.emit('bank-status-recent', recentBankStatusChanges);
+    }
   });
   socket.on('join room', (room) => {
     socket.join(room);
@@ -313,6 +332,15 @@ app.post('/api/user', async (req, res) => {
   }
 });
 
+app.get('/api/bank-status/recent', (req, res) => {
+  pruneBankStatusHistory();
+  const since = Number(req.query.since || 0);
+  const items = since > 0
+    ? recentBankStatusChanges.filter((item) => item.timestamp > since)
+    : recentBankStatusChanges;
+  res.json({ success: true, items });
+});
+
 app.post('/api/bank-status', async (req, res) => {
   try {
     const { bankId, bankName, accountNo, oldStatus, newStatus } = req.body;
@@ -326,60 +354,31 @@ app.post('/api/bank-status', async (req, res) => {
       });
     }
 
-    const title = `Bank Status: ${newStatus}`;
-    const body = `${bankName}${accountNo ? ` (${accountNo})` : ''} → ${newStatus}`;
-    const payloadData = {
+    const changeEvent = {
       type: 'bank_status',
       bankId: String(bankId || ''),
       bankName: String(bankName || ''),
       accountNo: String(accountNo || ''),
       oldStatus: String(oldStatus || ''),
       newStatus: String(newStatus || ''),
-      route: '/bank'
+      timestamp: Date.now()
     };
 
-    // Broadcast via FCM topic to all logged-in Apps (foreground, background, and terminated)
-    let fcmMessageId = null;
-    try {
-      fcmMessageId = await getMessaging().send({
-        topic: 'bank_status',
-        notification: {
-          title,
-          body,
-        },
-        data: payloadData,
-        android: {
-          priority: 'high',
-          notification: {
-            sound: 'default',
-            channelId: 'high_importance_channel',
-          }
-        },
-        apns: {
-          payload: {
-            aps: {
-              sound: 'default',
-              badge: 1,
-            }
-          }
-        }
-      });
-      console.log('✅ [API /api/bank-status] FCM topic sent:', fcmMessageId);
-    } catch (fcmError) {
-      console.error('❌ [API /api/bank-status] FCM topic send failed:', fcmError.message);
+    // Keep in-memory history (last 24h, max 20) for Apps that log in shortly after
+    pruneBankStatusHistory();
+    recentBankStatusChanges.unshift(changeEvent);
+    if (recentBankStatusChanges.length > MAX_BANK_STATUS_HISTORY) {
+      recentBankStatusChanges.length = MAX_BANK_STATUS_HISTORY;
     }
 
-    // Silent Socket.IO event for online Apps to immediately refresh bank list
-    io.to('app_users').emit('bank-status-changed', {
-      ...payloadData,
-      timestamp: Date.now()
-    });
+    // In-app Socket.IO broadcast ONLY (no lock-screen/system FCM push for privacy)
+    io.to('app_users').emit('bank-status-changed', changeEvent);
+    console.log('✅ [API /api/bank-status] Broadcasted in-app to room app_users');
 
     res.json({
       success: true,
       event: 'bank-status-changed',
-      fcmMessageId,
-      message: 'Bank status notification broadcasted successfully'
+      message: 'Bank status in-app notification broadcasted successfully'
     });
   } catch (error) {
     console.error('❌ [API /api/bank-status] Error:', error);
